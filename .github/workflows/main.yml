@@ -13,6 +13,8 @@ jobs:
     steps:
       - name: Configure Core RDP Settings
         run: |
+          $ErrorActionPreference = "Stop"
+
           # Enable Remote Desktop and disable Network Level Authentication (if needed)
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
                              -Name "fDenyTSConnections" -Value 0 -Force
@@ -21,18 +23,30 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
                              -Name "SecurityLayer" -Value 0 -Force
 
-          # Remove any existing rule with the same name to avoid duplication
+          # Remove any existing rule with the same name to avoid duplication.
+          # A missing rule is expected on the first run, so tolerate that specific
+          # case but surface any other unexpected failure.
           netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          
+          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1) {
+              Write-Error "Failed to delete existing firewall rule (exit code $LASTEXITCODE)"
+              exit 1
+          }
+
           # For testing, allow any incoming connection on port 3389
           netsh advfirewall firewall add rule name="RDP-Tailscale" `
             dir=in action=allow protocol=TCP localport=3389
+          if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to add firewall rule for port 3389 (exit code $LASTEXITCODE)"
+              exit 1
+          }
 
           # (Optional) Restart the Remote Desktop service to ensure changes take effect
           Restart-Service -Name TermService -Force
 
       - name: Create RDP User with Secure Password
         run: |
+          $ErrorActionPreference = "Stop"
+
           Add-Type -AssemblyName System.Security
           $charSet = @{
               Upper   = [char[]](65..90)      # A-Z
@@ -61,18 +75,37 @@ jobs:
 
       - name: Install Tailscale
         run: |
+          $ErrorActionPreference = "Stop"
+
           $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
           $installerPath = "$env:TEMP\tailscale.msi"
-          
+
           Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          if (-not (Test-Path $installerPath)) {
+              Write-Error "Tailscale installer was not downloaded to $installerPath"
+              exit 1
+          }
+
+          # Capture the process so the installer's exit code can be checked;
+          # msiexec failures are otherwise silently ignored.
+          $proc = Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+              Write-Error "Tailscale installation failed (msiexec exit code $($proc.ExitCode))"
+              exit 1
+          }
           Remove-Item $installerPath -Force
 
       - name: Establish Tailscale Connection
         run: |
+          $ErrorActionPreference = "Stop"
+
           # Bring up Tailscale with the provided auth key and set a unique hostname
           & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-          
+          if ($LASTEXITCODE -ne 0) {
+              Write-Error "tailscale up failed (exit code $LASTEXITCODE)"
+              exit 1
+          }
+
           # Wait for Tailscale to assign an IP
           $tsIP = $null
           $retries = 0
@@ -90,6 +123,8 @@ jobs:
       
       - name: Verify RDP Accessibility
         run: |
+          $ErrorActionPreference = "Stop"
+
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
           
           # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
